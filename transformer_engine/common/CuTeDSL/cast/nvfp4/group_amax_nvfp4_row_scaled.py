@@ -67,12 +67,14 @@ def colwise_amax_tile(
     sX_tile: cute.Tensor,  # (TILE_Y, TILE_X) bf16 SMEM input tile
     col: Int32,
     sRHT: Optional[cute.Tensor] = None,  # (16, 16) f32 SMEM RHT matrix, None for no RHT
+    RHT_UNROLL: cutlass.Constexpr[int] = 1,
 ) -> Float32:
     """Amax of one column of an SMEM tile, after the RHT (rounded to bf16) if sRHT is given."""
     tCol = sX_tile[None, col]
     amax = Float32(0.0)
     if cutlass.const_expr(sRHT is not None):
-        for blk in cutlass.range_constexpr(cute.size(tCol) // NVFP4_BLOCK_SCALING_SIZE):
+        # Unrolling all blocks keeps every block's RHT live at once and spills past 255 regs.
+        for blk in cutlass.range(cute.size(tCol) // NVFP4_BLOCK_SCALING_SIZE, unroll=RHT_UNROLL):
             x = [
                 tCol[blk * NVFP4_BLOCK_SCALING_SIZE + e].to(Float32)
                 for e in range(NVFP4_BLOCK_SCALING_SIZE)
@@ -113,18 +115,9 @@ class NVFP4RowScaledGroupAmaxKernel:
     Thread t owns chunk row t and chunk column t: it reads row t % 64 of the tiles in tile row
     t // 64, and column t % 64 of the tiles in tile column t // 64, so each tile is read by half
     the threads for rows and the other half for columns. A row is read in 16-byte vectors whose
-    order is staggered by row, so the threads of a warp hit different SMEM banks.
+    order is staggered by row, so the threads of a warp hit different SMEM banks. With the column
+    RHT, a CTA instead loads its chunk as one 128x128 tile (see __init__).
     """
-
-    NUM_TILES_X = 2
-    NUM_TILES_Y = 2
-    TILE_DIM_X = 64
-    TILE_DIM_Y = 64
-    CHUNK_DIM_X = NUM_TILES_X * TILE_DIM_X
-    CHUNK_DIM_Y = NUM_TILES_Y * TILE_DIM_Y
-
-    NUM_BUFFERS = 2  # one tile of prefetch beyond the current one
-    STAGES = NUM_TILES_X * NUM_TILES_Y
 
     THREADS = 128
     NUM_WARPS = THREADS // 32
@@ -134,6 +127,19 @@ class NVFP4RowScaledGroupAmaxKernel:
 
     def __init__(self, cfg: NVFP4RowScaledGroupAmaxConfig):
         self.cfg = cfg
+        # Autotuned on GB200: with the RHT, one 128x128 tile per CTA lets each thread unroll 4 RHT
+        # blocks without spilling.
+        APPLY_COL_RHT = cfg.APPLY_COL_RHT
+        self.NUM_TILES_X = 1 if APPLY_COL_RHT else 2
+        self.NUM_TILES_Y = 1 if APPLY_COL_RHT else 2
+        self.TILE_DIM_X = 128 if APPLY_COL_RHT else 64
+        self.TILE_DIM_Y = 128 if APPLY_COL_RHT else 64
+        self.CHUNK_DIM_X = self.NUM_TILES_X * self.TILE_DIM_X
+        self.CHUNK_DIM_Y = self.NUM_TILES_Y * self.TILE_DIM_Y
+        self.NUM_BUFFERS = 1 if APPLY_COL_RHT else 2  # input tiles in flight
+        self.STAGES = self.NUM_TILES_X * self.NUM_TILES_Y
+        # Column RHT blocks unrolled per loop iteration.
+        self.COL_RHT_UNROLL = 4 if APPLY_COL_RHT else 1
 
     def smem_bytes(self) -> int:
         """SMEM amax_main allocates: the mbarriers padded to sX's alignment, sX, and sRHT."""
@@ -339,7 +345,9 @@ class NVFP4RowScaledGroupAmaxKernel:
 
             if cutlass.const_expr(cfg.COLWISE):
                 if tile_x == stage_x:
-                    col_amax = cute.arch.fmax(col_amax, colwise_amax_tile(sX_tile, col, sRHT))
+                    col_amax = cute.arch.fmax(
+                        col_amax, colwise_amax_tile(sX_tile, col, sRHT, self.COL_RHT_UNROLL)
+                    )
 
             # This warp is done reading the input buffer.
             pipeline.consumer_release(consumer_state)
